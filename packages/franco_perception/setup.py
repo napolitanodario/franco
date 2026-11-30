@@ -20,5 +20,6 @@ setup(
     entry_points={'console_scripts': [
         "detect = franco_perception.detect_node:main",
         "obstacle = franco_perception.obstacle_node:main",
+        "obstacle2 = franco_perception.obstacle2_node:main",
     ]},
 )

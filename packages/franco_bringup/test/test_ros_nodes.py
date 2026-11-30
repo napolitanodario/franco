@@ -1,5 +1,6 @@
 """Use real Jazzy nodes/messages with synthetic images and a fake model."""
 
+import json
 import time
 import unittest
 from unittest.mock import patch
@@ -13,9 +14,11 @@ except ModuleNotFoundError:
 
 from cv_bridge import CvBridge
 from diagnostic_msgs.msg import DiagnosticArray, DiagnosticStatus
+from geometry_msgs.msg import Twist
 from rclpy.executors import SingleThreadedExecutor
 from rclpy.node import Node
 from rclpy.parameter import Parameter
+from sensor_msgs.msg import CameraInfo
 from vision_msgs.msg import Detection2DArray
 
 from franco_perception.detect_node import DetectNode, _to_detection
@@ -203,3 +206,34 @@ class NodeTests(unittest.TestCase):
         image.header.stamp = node.get_clock().now().to_msg()
         image.header.frame_id = "camera_depth_optical_frame"
         return image
+
+    def test_relative_tracker_uses_rectified_calibration_and_command_at_exposure(self):
+        from franco_perception.obstacle2_node import Obstacle2Node
+
+        node = Obstacle2Node()
+        self.addCleanup(node.destroy_node)
+        depth = np.full((60, 160), 2000, dtype=np.uint16)
+        depth[10:30, 78:83] = 800
+        earlier = self._depth(node, depth)
+        info = CameraInfo()
+        info.width, info.height = 160, 60
+        info.header = earlier.header
+        info.p[0], info.p[5], info.p[2], info.p[6] = 100.0, 100.0, 80.0, 30.0
+        command = Twist()
+        command.linear.x = 0.5
+        with patch.object(node._publisher, "publish") as publish:
+            node._on_depth(earlier)
+            self.assertFalse(publish.called)
+            node._on_info(info)
+            node._on_command(command)
+            node._on_depth(earlier)
+            first = json.loads(publish.call_args.args[0].data)
+            self.assertEqual(first["obstacles"][0]["path"], "unknown")
+            depth[10:30, 78:83], depth[10:30, 83:88] = 2000, 800
+            later = self._depth(node, depth)
+            node._on_depth(later)
+            second = json.loads(publish.call_args.args[0].data)
+            self.assertEqual(second["frame_id"], later.header.frame_id)
+            self.assertEqual(second["obstacles"][0]["direction"], "right")
+            self.assertEqual(second["obstacles"][0]["path"], "inside")
+            self.assertEqual(second["obstacles"][0]["id"], first["obstacles"][0]["id"])
