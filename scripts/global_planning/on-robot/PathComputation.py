@@ -9,10 +9,13 @@ Input: a start and a goal as GPS coordinates (latitude, longitude).
 Output: the path the robot must follow, as GPS coordinates.
 """
 
+import os
 from typing import Callable, List, Optional, Tuple
 
+import geopandas as gpd
 import networkx as nx
 import osmnx as ox
+from shapely.geometry import LineString
 
 from heuristics import haversine
 
@@ -24,8 +27,59 @@ Heuristic = Callable[[float, float, float, float], float]
 
 
 def load_map(path: str) -> nx.MultiDiGraph:
-    """Load a map previously saved with the on-laptop tool (works offline)."""
-    return ox.load_graphml(path)
+    """
+    Load a map saved by the on-laptop app (works offline).
+    Supported formats: .graphml and .gpkg (GeoPackage).
+    """
+    extension = os.path.splitext(path)[1].lower()
+    if extension == ".graphml":
+        return ox.load_graphml(path)
+    if extension == ".gpkg":
+        return _load_geopackage(path)
+    raise ValueError(f"Unsupported map format '{extension}': use .graphml or .gpkg")
+
+
+def _load_geopackage(path: str) -> nx.MultiDiGraph:
+    """
+    A GeoPackage saved by OSMnx contains two tables (layers):
+    "nodes" (one row per intersection) and "edges" (one row per street).
+    OSMnx can save this format but has no function to load it back,
+    so the graph is rebuilt from the two tables.
+    """
+    nodes = gpd.read_file(path, layer="nodes").set_index("osmid")
+    edges = gpd.read_file(path, layer="edges")
+
+    # OSMnx can save the edges in two ways:
+    # - directed=True: one row per direction -> the file is already complete;
+    # - directed=False (default): ONE row per street, with its real direction
+    #   in the "from" and "to" columns -> the missing directions must be added.
+    saved_once = {"from", "to"}.issubset(edges.columns)
+    if saved_once:
+        edges["u"], edges["v"] = edges["from"], edges["to"]
+
+    G = ox.graph_from_gdfs(nodes, edges.set_index(["u", "v", "key"]))
+    if saved_once:
+        _add_opposite_directions(G)
+    return G
+
+
+def _is_oneway(value) -> bool:
+    """True if a street is one-way (the file may store True, 1 or "True")."""
+    return str(value).strip().lower() in ("true", "1", "yes")
+
+
+def _add_opposite_directions(G: nx.MultiDiGraph) -> None:
+    """
+    Add the opposite direction of every two-way street (same attributes,
+    shape reversed). One-way streets are left as they are.
+    """
+    for u, v, data in list(G.edges(data=True)):
+        if _is_oneway(data.get("oneway", False)):
+            continue
+        reverse = dict(data)
+        if "geometry" in reverse:
+            reverse["geometry"] = LineString(list(reverse["geometry"].coords)[::-1])
+        G.add_edge(v, u, **reverse)
 
 
 class PathComputation:
