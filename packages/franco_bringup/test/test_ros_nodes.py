@@ -14,7 +14,6 @@ except ModuleNotFoundError:
 
 from cv_bridge import CvBridge
 from diagnostic_msgs.msg import DiagnosticArray, DiagnosticStatus
-from geometry_msgs.msg import Twist
 from rclpy.executors import SingleThreadedExecutor
 from rclpy.node import Node
 from rclpy.parameter import Parameter
@@ -207,33 +206,56 @@ class NodeTests(unittest.TestCase):
         image.header.frame_id = "camera_depth_optical_frame"
         return image
 
-    def test_relative_tracker_uses_rectified_calibration_and_command_at_exposure(self):
+    def test_obstacle2_segments_distinct_depths_and_reports_diagnostics(self):
         from franco_perception.obstacle2_node import Obstacle2Node
 
-        node = Obstacle2Node()
+        node = Obstacle2Node(parameter_overrides=[
+            Parameter("pixel_stride", Parameter.Type.INTEGER, 1),
+            Parameter("min_cell_points", Parameter.Type.INTEGER, 2),
+            Parameter("min_cluster_cells", Parameter.Type.INTEGER, 1),
+            Parameter("min_obstacle_width_m", Parameter.Type.DOUBLE, 0.02),
+        ])
         self.addCleanup(node.destroy_node)
-        depth = np.full((60, 160), 2000, dtype=np.uint16)
-        depth[10:30, 78:83] = 800
-        earlier = self._depth(node, depth)
+
+        # Synthetic 60x160 depth scene: background wall at 1.50 m and foreground pole at 0.60 m.
+        depth = np.full((60, 160), 2800, dtype=np.uint16)
+        depth[10:35, 30:130] = 1500
+        depth[15:35, 75:86] = 600
+
+        frame = self._depth(node, depth)
         info = CameraInfo()
         info.width, info.height = 160, 60
-        info.header = earlier.header
+        info.header = frame.header
         info.p[0], info.p[5], info.p[2], info.p[6] = 100.0, 100.0, 80.0, 30.0
-        command = Twist()
-        command.linear.x = 0.5
+
         with patch.object(node._publisher, "publish") as publish:
-            node._on_depth(earlier)
+            # Before CameraInfo arrives: nothing published, WARN diagnostic.
+            node._on_depth(frame)
             self.assertFalse(publish.called)
+            self.assertEqual(self.status(node).level, DiagnosticStatus.WARN)
+
+            # With matching CameraInfo: publishes 2 separated obstacles closest-first and OK diagnostic.
             node._on_info(info)
-            node._on_command(command)
-            node._on_depth(earlier)
-            first = json.loads(publish.call_args.args[0].data)
-            self.assertEqual(first["obstacles"][0]["path"], "unknown")
-            depth[10:30, 78:83], depth[10:30, 83:88] = 2000, 800
-            later = self._depth(node, depth)
-            node._on_depth(later)
-            second = json.loads(publish.call_args.args[0].data)
-            self.assertEqual(second["frame_id"], later.header.frame_id)
-            self.assertEqual(second["obstacles"][0]["direction"], "right")
-            self.assertEqual(second["obstacles"][0]["path"], "inside")
-            self.assertEqual(second["obstacles"][0]["id"], first["obstacles"][0]["id"])
+            node._on_depth(frame)
+            self.assertEqual(publish.call_count, 1)
+            payload = json.loads(publish.call_args.args[0].data)
+            self.assertEqual(payload["frame_id"], frame.header.frame_id)
+            self.assertTrue(payload["has_valid_depth"])
+            self.assertEqual(len(payload["obstacles"]), 2)
+            self.assertAlmostEqual(payload["obstacles"][0]["nearest_m"], 0.60, places=2)
+            self.assertAlmostEqual(payload["obstacles"][1]["nearest_m"], 1.50, places=2)
+            self.assertEqual(self.status(node).level, DiagnosticStatus.OK)
+
+            # Empty all-zero depth frame: explicit has_valid_depth=False and WARN diagnostic.
+            empty = self._depth(node, np.zeros((60, 160), dtype=np.uint16))
+            node._on_depth(empty)
+            empty_payload = json.loads(publish.call_args.args[0].data)
+            self.assertFalse(empty_payload["has_valid_depth"])
+            self.assertEqual(empty_payload["obstacles"], [])
+            self.assertEqual(self.status(node).level, DiagnosticStatus.WARN)
+
+            # Wrong encoding -> ERROR diagnostic.
+            bad = self._depth(node, depth)
+            bad.encoding = "32FC1"
+            node._on_depth(bad)
+            self.assertEqual(self.status(node).level, DiagnosticStatus.ERROR)

@@ -43,32 +43,29 @@ it builds only unless `activate` is selected, then checks live data and rolls ba
 One-time service setup and release behavior: [bench setup](docs/design.md#bench-setup).
 The installed `config/bench.yaml` defines the bench; `FRANCO_CONFIG` can override it.
 
-### Camera-relative obstacle tracking
+### Metric depth obstacle segmentation (`obstacle2`)
 
-For the geometry behind the detector and a worked example of turning past a tree, see the [Obstacle2 guide](packages/franco_perception/README_obstacle2.md).
+For the segmentation pipeline, parameters, and output fields, see the [Obstacle2 guide](packages/franco_perception/README_obstacle2.md).
 
-With the bench streaming depth, build the workspace and run the experimental
-tracker in a second, sourced ROS shell. Set the camera height above the floor
-and the full corridor width (robot width plus desired clearance), in metres.
-The example assumes a level camera centred on the robot and facing forward.
+With the bench streaming depth, build the workspace and run the stateless BEV
+obstacle segmenter in a second, sourced ROS shell using the explicit parameter
+profile [obstacle2.yaml](packages/franco_perception/config/obstacle2.yaml) (or
+override individual parameters with `-p`):
 
 ```bash
-ros2 run franco_perception obstacle2 --ros-args -p camera_height_m:=0.25 -p corridor_width_m:=0.40
+ros2 run franco_perception obstacle2 --ros-args --params-file \
+  "$(ros2 pkg prefix franco_perception)/share/franco_perception/config/obstacle2.yaml"
 # In another sourced shell
-ros2 topic echo /franco/obstacle_motion
+ros2 topic echo /franco/obstacles
 ```
 
-The node groups connected depth pixels within `range_m` (default 1 m), excluding
-the lowest 4 cm above the floor. Each JSON message contains the depth frame ID,
-source timestamp and observed tracks. Each track reports its ID, median depth
-and lateral position in metres. `direction` describes the apparent drift of
-its bearing (`left`, `right`, `steady`, or `unknown` on first observation).
-`path` reports overlap with the next `range_m` metres of the commanded arc.
-`entered` and `exited` mark a change from the previous observed frame.
-`inside` and `outside` report current membership.
-
-A forward command on `/franco/cmd_vel` must have been received in the 0.5 s
-before the frame for path evaluation. Missing commands, stops, turns in place
-and reverse yield `path: unknown`. A frame without usable depth reports
-`has_depth: false`. Track IDs are local to consecutive observations. Touching
-silhouettes can merge. A gap over 0.5 s starts new tracks.
+Each frame is processed independently without subscribing to `/franco/cmd_vel`
+or assuming a robot trajectory. Valid depth pixels inside `[min_depth_m, max_depth_m]`
+and the robot height band `[min_height_m, max_height_m]` (corrected for
+`camera_pitch_deg`) are projected onto a metric Bird's-Eye View `(X, Z)` grid
+and clustered by Euclidean distance (`cluster_distance_m`). Each JSON message
+reports the source camera `frame_id`, timestamp, `has_valid_depth`,
+`valid_depth_ratio`, and the segmented obstacles sorted closest-first with
+`nearest_m`, `farthest_m`, `depth_m`, `left_m`, `right_m`, `width_m`,
+`min_height_m`, `max_height_m`, and `bbox_px`. Node health is published on
+`/diagnostics` as `franco_obstacle2`.

@@ -1,50 +1,110 @@
-# Obstacle2: Tracking obstacles relative to Franco’s path
+# Obstacle2: Metric Bird's-Eye View Obstacle Segmentation
 
-A tree trunk is 80 cm in front of Franco. As Franco turns left, the trunk can appear to move right in the camera image even though it is standing still. Can Franco pass it? That depends on where the trunk’s **edge** lies relative to the turn. A wide trunk may still block part of the path after its centre has moved to one side.
+`obstacle2` turns each rectified RealSense depth frame into a list of **distinct physical obstacles** with their 3D position and size in meters, published as JSON on `/franco/obstacles`.
 
-The original detector, `obstacle.py`, counts nearby pixels in a fixed image window. `obstacle2` follows each visible obstacle across frames and reports two things independently. **`direction`** describes how the obstacle’s bearing changes from the camera’s point of view. **`path`** describes whether any part of the visible obstacle overlaps the corridor Franco would follow if it kept its current velocity command.
+Unlike [obstacle.py](franco_perception/obstacle.py) (which checks one fixed 2D pixel box and publishes a single `true`/`false` stop flag), `obstacle2` projects depth points onto a top-down floor map so objects at different depths stay separate instead of merging in 2D image space. Every frame is processed independently—no RGB image, no YOLO, no `/franco/cmd_vel`, and no trajectory assumptions.
 
-## Example: turning past a tree
+## Why Bird's-Eye View (top-down)?
 
-The test uses a 20 cm wide corridor and two depth frames taken 0.1 seconds apart. [Tree-tracking test](test/test_obstacle2.py)
+In a front-facing depth image, a close box (`0.60 m`) directly in front of a wall (`1.50 m`) overlaps the wall's silhouette. Projecting points onto a flat top-down `(X, Z)` floor grid separates them by the empty floor space between them:
 
-| Frame | Motion command | Observed trunk position | `direction` | `path` |
-| --- | --- | --- | --- | --- |
-| First | Drive straight at 0.5 m/s | Centred, 80 cm ahead | `unknown` | `inside` |
-| Second | Drive at 0.5 m/s and turn left at 0.5 rad/s | 8 cm right, still 80 cm ahead | `right` | `exited` |
-
-Viewed from above, the 8 cm and 80 cm measurements are the two perpendicular sides of a right triangle. `right_m` measures the sideways offset. Positive values mean right and negative values mean left. `depth_m` measures forward depth. In the second frame the trunk keeps its ID, its bearing shifts right, and its visible edge is clear of the newly commanded curve.
-
-## From depth pixels to a path decision
-
-1. **Find nearby obstacles.** The RealSense supplies a rectified depth image in millimetres. The tracker selects pixels from 10 cm up to the configured range. Using the camera calibration and mounting height, it estimates each point’s height above the floor and keeps points at least 4 cm above it. It groups adjacent pixels, including diagonal neighbours, and keeps groups of at least 50 pixels.
-
-2. **Match observations across frames.** For each group, the tracker measures median depth and estimates the sideways offset of its centre. It compares those positions with the previous frame and matches the closest eligible pairs first. Each observation can belong to one pair. A matched group keeps its ID. Touching silhouettes can merge, and two obstacles crossing close together can exchange IDs. Losing sight of a group or receiving the next frame more than 0.5 seconds later starts a new track.
-
-3. **Measure apparent motion.** For a matched ID, the tracker computes the bearing as `atan2(right_m, depth_m)` and compares it with the previous bearing. A change faster than 2 degrees per second yields `left` or `right`. A smaller change, including the threshold itself, yields `steady`. The first observation yields `unknown`. An obstacle coming straight towards the camera can therefore remain `steady` while its `depth_m` decreases.
-
-4. **Check the obstacle’s footprint against the turn.** Forward speed and yaw rate determine the next `range_m` metres of the commanded path. The centreline is a straight segment or a circular arc. For a turn, the radius is forward speed divided by the absolute yaw rate. A group overlaps the corridor if **at least one of its selected depth pixels** is within half the corridor width of that centreline. This captures a trunk whose centre sits outside the corridor while one edge still protrudes into it. [Tracking and corridor calculations](franco_perception/obstacle2.py)
-
-## Reading the result on the bench
-
-The ROS 2 node consumes rectified depth images, matching camera calibration and velocity commands on `/franco/cmd_vel`. With the RealSense streaming and the built workspace sourced, run these commands in separate ROS terminals. [ROS 2 node](franco_perception/obstacle2_node.py)
-
-```bash
-ros2 run franco_perception obstacle2
+```text
+         Z (forward)
+         ▲
+  1.50 m │   ████████████████████   ← wall (obstacle 2)
+         │
+         │         (empty floor)
+         │
+  0.60 m │         ████             ← box (obstacle 1)
+         │
+  0.00 m └──────────📷────────────► X (left / right)
+                  camera
 ```
 
-```bash
-ros2 topic echo /franco/obstacle_motion
+## Coordinate frame
+
+- **`X` (`left_m`, `right_m`, `center_x_m`)**: lateral meters in the camera optical frame (`-` left, `+` right).
+- **`Z` (`nearest_m`, `farthest_m`, `depth_m`)**: horizontal distance forward along the floor from the camera optical center.
+- **`height` (`min_height_m`, `max_height_m`)**: vertical meters upward from the floor plane, corrected for `camera_height_m` and downward tilt `camera_pitch_deg` (`+` tilts toward the floor).
+
+## Pipeline ([obstacle2.py](franco_perception/obstacle2.py))
+
+1. **Subsample & range filter.** Reads a `16UC1` depth image (millimeters, `0` = missing), decimates by `pixel_stride`, drops readings below `min_depth_m` or past the pitch-adjusted optical depth limit, and records `has_valid_depth` / `valid_depth_ratio`.
+2. **3D back-projection & vertical collision band.** Projects valid pixels with `CameraInfo` intrinsics `(fx, fy, cx, cy)` into level ground coordinates `(X, Z, height)` and keeps only points inside `[min_depth_m, max_depth_m]` and `[min_height_m, max_height_m]`. This removes both the floor and overhead clearance.
+3. **Metric BEV occupancy grid.** Bins surviving points into `cell_size_m × cell_size_m` cells on the `(X, Z)` plane. Cells with fewer than `min_cell_points` hits are discarded to reject sparse RealSense flying pixels and edge noise.
+4. **Exact Euclidean clustering.** Groups occupied BEV cells whose centers are within `cluster_distance_m` (4-connected when `< √2` cells, 8-connected when `< 2` cells, and exact Euclidean Union-Find merge beyond 2 cells). Clusters with fewer than `min_cluster_cells` are dropped.
+5. **Obstacle bounds.** Computes each cluster's metric bounds and full-resolution pixel box `bbox_px`, filters out clusters narrower than `min_obstacle_width_m`, and sorts closest-first (`nearest_m`, then `center_x_m`).
+
+## Output (`/franco/obstacles`)
+
+Published as `std_msgs/String` JSON by [obstacle2_node.py](franco_perception/obstacle2_node.py):
+
+```json
+{
+  "frame_id": "camera_depth_optical_frame",
+  "stamp_sec": 1734900000,
+  "stamp_nanosec": 123456789,
+  "has_valid_depth": true,
+  "valid_depth_ratio": 0.8421,
+  "obstacles": [
+    {
+      "nearest_m": 0.60,
+      "farthest_m": 0.63,
+      "depth_m": 0.61,
+      "left_m": -0.15,
+      "right_m": 0.15,
+      "center_x_m": 0.00,
+      "width_m": 0.30,
+      "min_height_m": 0.05,
+      "max_height_m": 0.34,
+      "cell_count": 6,
+      "pixel_count": 412,
+      "bbox_px": [260, 196, 380, 318]
+    }
+  ]
+}
 ```
 
-Each message contains the camera frame ID, the image timestamp, `has_depth` and the list of tracked obstacles. For each track, `entered` and `exited` mark the frame when corridor membership changes. If the situation persists, the next frame reports `inside` or `outside`. A steering change alone can produce `exited` while the observed bearing remains `steady`.
+## Running on the bench
 
-Path evaluation requires a forward command received within the **0.5 seconds before the image was captured**. A missing or expired command, a stop, a spin in place or reverse motion yields `path = unknown`. Visual tracking can still report `direction`. If `has_depth = false`, the entire image lacks a depth measurement that meets the 10 cm minimum.
+With the RealSense streaming depth and the workspace sourced, run with [config/obstacle2.yaml](config/obstacle2.yaml) (or override individual values with `-p`):
 
-| ROS parameter | Default | Physical meaning |
+```bash
+ros2 run franco_perception obstacle2 --ros-args --params-file \
+  "$(ros2 pkg prefix franco_perception)/share/franco_perception/config/obstacle2.yaml"
+```
+
+Inspect output and diagnostics in another sourced shell:
+
+```bash
+ros2 topic echo /franco/obstacles
+ros2 topic echo /diagnostics
+```
+
+## Parameters
+
+[obstacle2.py](franco_perception/obstacle2.py) has no hidden defaults—every threshold must be passed explicitly via `SegmentationConfig`. Defaults live in [config/obstacle2.yaml](config/obstacle2.yaml) and are validated and logged by [obstacle2_node.py](franco_perception/obstacle2_node.py) at startup.
+
+| ROS parameter | Profile value | Meaning |
 | --- | --- | --- |
-| `range_m` | 1.00 m | Maximum depth considered and length of the path segment evaluated. |
-| `corridor_width_m` | 0.40 m | Full corridor width. Set it from Franco’s width and the clearance needed on each side. |
-| `camera_height_m` | 0.25 m | Height of the camera’s optical centre above the floor, used for floor filtering. |
+| `depth_topic` | `camera/camera/depth/image_rect_raw` | Rectified `16UC1` depth image topic (mm). |
+| `camera_info_topic` | `camera/camera/depth/camera_info` | Matching depth `CameraInfo` topic. |
+| `obstacles_topic` | `franco/obstacles` | Output JSON topic (`std_msgs/String`). |
+| `result_timeout` | `2.0` s | Max accepted frame age before diagnostics warn. |
+| `min_depth_m` | `0.25` m | Minimum trusted RealSense depth distance. |
+| `max_depth_m` | `2.50` m | Maximum forward distance segmented. |
+| `camera_height_m` | `0.25` m | Depth optical center height above the floor. |
+| `camera_pitch_deg` | `0.0` deg | Downward camera tilt (`+` tilts toward floor). |
+| `min_height_m` | `0.05` m | Floor exclusion margin above ground plane. |
+| `max_height_m` | `0.60` m | Robot clearance ceiling; higher points are ignored. |
+| `cell_size_m` | `0.05` m | Side length of each BEV `(X, Z)` cell. |
+| `min_cell_points` | `4` | Minimum valid pixels to mark a BEV cell occupied. |
+| `cluster_distance_m` | `0.10` m | Max Euclidean distance between cell centers in one obstacle. |
+| `min_cluster_cells` | `2` | Minimum occupied BEV cells to emit an obstacle. |
+| `min_obstacle_width_m` | `0.04` m | Minimum lateral width to emit an obstacle. |
+| `pixel_stride` | `2` | Integer sampling stride (`1` = 640×480, `2` = 320×240). |
 
-The model assumes a level, centred, forward-facing camera over a flat floor. The corridor follows the commanded motion. Synthetic frames exercise the calculations and ROS output. The camera mounting and the agreement between the calculated corridor and the space swept by the physical robot during a turn still need to be checked on Franco.
+## Diagnostics & limits
+
+- **Health (`/diagnostics` as `franco_obstacle2`):** Missing or mismatched `CameraInfo`, stale/future timestamps, or frames with `has_valid_depth = false` report `WARN` (never silently reported as clear). Wrong encodings or decoding failures report `ERROR`.
+- **Assumptions:** Floor removal assumes a locally flat floor and accurate `camera_height_m` / `camera_pitch_deg`. Obstacles are segmented per frame with no cross-frame tracking or velocity estimation.

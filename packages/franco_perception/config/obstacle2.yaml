@@ -1,0 +1,38 @@
+# Parameter profile for franco_obstacle2 (BEV depth obstacle segmentation).
+#
+# Run with:
+#   ros2 run franco_perception obstacle2 --ros-args --params-file \
+#     "$(ros2 pkg prefix franco_perception)/share/franco_perception/config/obstacle2.yaml"
+#
+# Every segmentation threshold is listed here explicitly; obstacle2.py has no
+# hardcoded fallback defaults.
+
+franco_obstacle2:
+  ros__parameters:
+    # ROS topics and freshness timeout
+    depth_topic: "camera/camera/depth/image_rect_raw"
+    camera_info_topic: "camera/camera/depth/camera_info"
+    obstacles_topic: "franco/obstacles"
+    result_timeout: 2.0
+
+    # Depth range (meters) trusted from the RealSense D415
+    min_depth_m: 0.25
+    max_depth_m: 2.50
+
+    # Camera mounting geometry relative to the floor
+    camera_height_m: 0.25
+    camera_pitch_deg: 0.0
+
+    # Robot vertical collision band above the floor (meters)
+    min_height_m: 0.05
+    max_height_m: 0.60
+
+    # Bird's-Eye View (X-Z) metric grid and Euclidean clustering
+    cell_size_m: 0.05
+    min_cell_points: 4
+    cluster_distance_m: 0.10
+    min_cluster_cells: 2
+    min_obstacle_width_m: 0.04
+
+    # Image sampling stride (1 = full 640x480, 2 = 320x240)
+    pixel_stride: 2
